@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Now Playing Wallpaper — self-contained macOS menu bar app.
+// Sleeve — self-contained macOS menu bar app.
 // Watches Apple Music and sets the desktop wallpaper to the current album cover,
 // composited Apple-Music-style (sharp cover over a styled, color-matched background).
-// Everything is in this one binary: Music reading (AppleScript), hi-res fetch
+// Everything is in this one binary: Music reading (playerInfo notifications, with
+// AppleScript for the first read and embedded artwork), hi-res fetch
 // (iTunes API), compositing (Core Image), wallpaper setting (NSWorkspace),
 // settings (UserDefaults), and launch-at-login (SMAppService).
 
@@ -31,7 +32,7 @@ defaults.register(defaults: [
 ])
 
 // App name/version read from the bundle so renaming only touches Info.plist.
-let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Now Playing Wallpaper"
+let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Sleeve"
 let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
 
 // MARK: - Support directory
@@ -44,7 +45,25 @@ let supportDir: URL = {
     return base
 }()
 
-// MARK: - AppleScript helpers
+// MARK: - Now Playing
+
+let musicBundleID = "com.apple.Music"
+
+/// What Music is doing right now. `albumKey` identifies the cover: it's the same for
+/// every track on an album, so moving to the next song doesn't refetch or re-render.
+struct NowPlaying: Equatable {
+    var playing: Bool
+    var artist = ""
+    var album = ""
+
+    var albumKey: String { "\(artist)|||\(album)" }
+}
+
+/// Checks the running-apps list instead of asking System Events, so it needs no
+/// permission and never launches Music.
+func musicIsRunning() -> Bool {
+    !NSRunningApplication.runningApplications(withBundleIdentifier: musicBundleID).isEmpty
+}
 
 @discardableResult
 func runAS(_ source: String) -> String? {
@@ -55,26 +74,50 @@ func runAS(_ source: String) -> String? {
     return r.stringValue
 }
 
-func currentTrackKey() -> String {
+/// Prefers the album artist so compilations resolve to one album, not one per artist.
+func pickArtist(albumArtist: String?, artist: String?) -> String {
+    let aa = (albumArtist ?? "").trimmingCharacters(in: .whitespaces)
+    return aa.isEmpty ? (artist ?? "") : aa
+}
+
+/// Asks Music directly: at launch, after wake, and when a track starts (the playerInfo
+/// notification has no album artist). Returns nil if Music couldn't be asked, e.g.
+/// the user declined the permission to control it.
+func queryNowPlaying() -> NowPlaying? {
+    guard musicIsRunning() else { return NowPlaying(playing: false) }
     let src = """
-    tell application "System Events"
-        if not (exists process "Music") then return "NOT_RUNNING"
-    end tell
     tell application "Music"
-        set pstate to (player state as text)
-        if pstate is not "playing" then return pstate
+        if (player state as text) is not "playing" then return "STOPPED"
         try
-            set k to (get artist of current track) & "|||" & (get album of current track) & "|||" & (get name of current track)
+            set t to current track
+            return "PLAYING|||" & (album artist of t) & "|||" & (artist of t) & "|||" & (album of t)
         on error
-            return "NO_TRACK"
+            return "STOPPED"
         end try
-        return "PLAYING|||" & k
     end tell
     """
-    return runAS(src) ?? "NOT_RUNNING"
+    guard let r = runAS(src) else { return nil }
+    let p = r.components(separatedBy: "|||")
+    guard r.hasPrefix("PLAYING|||"), p.count >= 4 else { return NowPlaying(playing: false) }
+    return NowPlaying(playing: true, artist: pickArtist(albumArtist: p[1], artist: p[2]), album: p[3])
+}
+
+/// Reads the `com.apple.Music.playerInfo` notification Music posts on every change.
+/// It carries the track artist but not the album artist, so `Engine.update` asks Music
+/// for that and uses this only as a fallback. Returns nil when it says "playing" but
+/// carries no album (some radio and streams).
+func nowPlaying(fromPlayerInfo info: [AnyHashable: Any]) -> NowPlaying? {
+    guard (info["Player State"] as? String) == "Playing" else { return NowPlaying(playing: false) }
+    let album = (info["Album"] as? String) ?? ""
+    if album.isEmpty { return nil }
+    return NowPlaying(playing: true,
+                      artist: pickArtist(albumArtist: info["Album Artist"] as? String,
+                                         artist: info["Artist"] as? String),
+                      album: album)
 }
 
 func saveEmbeddedArtwork(to path: String) -> Bool {
+    guard musicIsRunning() else { return false }
     let src = """
     tell application "Music"
         set arts to artworks of current track
@@ -92,37 +135,132 @@ func saveEmbeddedArtwork(to path: String) -> Bool {
 
 // MARK: - hi-res artwork fetch (iTunes Search API)
 
-func fetchHiRes(artist: String, album: String, to path: String) -> Bool {
-    var comps = URLComponents(string: "https://itunes.apple.com/search")!
-    comps.queryItems = [
-        URLQueryItem(name: "term", value: "\(artist) \(album)"),
-        URLQueryItem(name: "entity", value: "album"),
-        URLQueryItem(name: "limit", value: "1"),
-    ]
-    guard let url = comps.url else { return false }
-
-    let sem = DispatchSemaphore(value: 0)
-    var ok = false
+let http: URLSession = {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.timeoutIntervalForRequest = 10
-    let session = URLSession(configuration: cfg)
-    session.dataTask(with: url) { data, _, _ in
-        defer { sem.signal() }
-        guard let data = data,
+    cfg.timeoutIntervalForResource = 30
+    return URLSession(configuration: cfg)
+}()
+
+func syncGet(_ url: URL) -> Data? {
+    let sem = DispatchSemaphore(value: 0)
+    var out: Data?
+    http.dataTask(with: url) { data, resp, _ in
+        if let r = resp as? HTTPURLResponse, (200..<300).contains(r.statusCode) { out = data }
+        sem.signal()
+    }.resume()
+    sem.wait()
+    return out
+}
+
+/// Folds case, accents and width, drops edition tags like "(Deluxe Edition)",
+/// "[Remastered]", " - EP" / " - Single", and keeps only letters and digits.
+func normalizeTitle(_ s: String) -> String {
+    var t = s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+    // Only edition tags: "(Blue Album)" and "(Teal Album)" are different records.
+    t = t.replacingOccurrences(
+        of: #"\s*[\(\[][^\)\]]*\b(deluxe|remaster(ed)?|edition|expanded|anniversary|bonus|version|reissue|explicit|clean)\b[^\)\]]*[\)\]]"#,
+        with: "", options: .regularExpression)
+    t = t.replacingOccurrences(
+        of: #"\s+-\s+(ep|single|.*\b(deluxe|remaster(ed)?|edition|expanded|anniversary|version)\b.*)\s*$"#,
+        with: "", options: .regularExpression)
+    t = t.replacingOccurrences(of: "&", with: "and")
+    let kept = t.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+    let joined = String(String.UnicodeScalarView(kept))
+    return joined.isEmpty ? s.lowercased() : joined
+}
+
+/// Scores one iTunes result against what's playing; 0 means "not this album".
+/// The album must match after normalizing (an exact title scores higher, so the
+/// edition you're playing beats its deluxe sibling) and so must the artist, unless
+/// Music gave us none.
+func matchScore(artist: String, album: String, resultArtist: String, resultAlbum: String) -> Int {
+    var score = 0
+    if resultAlbum.caseInsensitiveCompare(album) == .orderedSame { score += 3 }
+    else if normalizeTitle(resultAlbum) == normalizeTitle(album) { score += 2 }
+    else { return 0 }
+
+    if artist.isEmpty { return score }
+    let a = normalizeTitle(artist), b = normalizeTitle(resultArtist)
+    if a == b { score += 2 }
+    else if !a.isEmpty, !b.isEmpty, a.contains(b) || b.contains(a) { score += 1 }
+    else { return 0 }
+    return score
+}
+
+/// Picks the best-matching result from an iTunes search response, or nil.
+func bestArtworkURL(in results: [[String: Any]], artist: String, album: String) -> String? {
+    var best: (score: Int, url: String)?
+    for r in results {
+        guard let art = r["artworkUrl100"] as? String,
+              let rAlbum = r["collectionName"] as? String else { continue }
+        let s = matchScore(artist: artist, album: album,
+                           resultArtist: (r["artistName"] as? String) ?? "", resultAlbum: rAlbum)
+        if s > 0, s > (best?.score ?? 0) { best = (s, art) }   // ties keep iTunes' order
+    }
+    return best?.url
+}
+
+/// Stores to search: this Mac's region first (many albums, e.g. Japanese ones, aren't
+/// in the US store), then the US store, which has the most complete catalog.
+let artworkStores: [String] = {
+    let region = Locale.current.region?.identifier ?? "US"
+    return region == "US" ? ["US"] : [region, "US"]
+}()
+
+/// Downloads the 3000×3000 cover for the matching album. Returns false, rather than
+/// guessing, when no store has a match; the caller then uses Music's embedded artwork.
+func fetchHiRes(artist: String, album: String, to path: String) -> Bool {
+    for country in artworkStores {
+        var comps = URLComponents(string: "https://itunes.apple.com/search")!
+        comps.queryItems = [
+            URLQueryItem(name: "term", value: "\(artist) \(album)"),
+            URLQueryItem(name: "entity", value: "album"),
+            URLQueryItem(name: "limit", value: "10"),
+            URLQueryItem(name: "country", value: country),
+        ]
+        guard let url = comps.url,
+              let data = syncGet(url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]],
-              let first = results.first,
-              let art100 = first["artworkUrl100"] as? String else { return }
+              let art100 = bestArtworkURL(in: results, artist: artist, album: album) else { continue }
         // upgrade the size token (…/100x100bb.jpg -> …/3000x3000bb.jpg)
         let hi = art100.replacingOccurrences(
             of: #"/\d{2,5}x\d{2,5}bb"#, with: "/3000x3000bb",
             options: .regularExpression)
-        guard let hiURL = URL(string: hi),
-              let img = try? Data(contentsOf: hiURL), !img.isEmpty else { return }
-        do { try img.write(to: URL(fileURLWithPath: path)); ok = true } catch {}
-    }.resume()
-    sem.wait()
-    return ok
+        guard let hiURL = URL(string: hi), let img = syncGet(hiURL), !img.isEmpty else { continue }
+        do { try img.write(to: URL(fileURLWithPath: path)); return true } catch { return false }
+    }
+    return false
+}
+
+// MARK: - artwork cache
+
+/// Hi-res covers kept on disk by album, so replaying an album needs no download.
+let artworkDir: URL = {
+    let d = supportDir.appendingPathComponent("artwork", isDirectory: true)
+    try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+    return d
+}()
+let artworkCacheLimit = 40
+
+func cachedArtworkPath(for albumKey: String) -> String {
+    // FNV-1a: a stable file name (Swift's hashValue changes between launches).
+    var h: UInt64 = 0xcbf29ce484222325
+    for b in albumKey.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+    return artworkDir.appendingPathComponent(String(format: "%016llx.img", h)).path
+}
+
+/// Keeps the most recently used covers and deletes the rest.
+func pruneArtworkCache() {
+    let keys: [URLResourceKey] = [.contentModificationDateKey]
+    guard let files = try? fm.contentsOfDirectory(at: artworkDir, includingPropertiesForKeys: keys) else { return }
+    func date(_ u: URL) -> Date {
+        (try? u.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
+    }
+    for f in files.sorted(by: { date($0) > date($1) }).dropFirst(artworkCacheLimit) {
+        try? fm.removeItem(at: f)
+    }
 }
 
 // MARK: - compositor (Core Image)
@@ -269,23 +407,45 @@ func makeMenuBarIcon() -> NSImage {
 // MARK: - Engine
 
 final class Engine {
-    private let q = DispatchQueue(label: "engine")
-    private var busy = false
-    private var lastKey = ""
+    private let q = DispatchQueue(label: "engine")   // serial: all state below lives on it
+    private var now = NowPlaying(playing: false)
+    private var shownKey = ""          // albumKey of the cover on screen
+    private var failedKey = ""         // album whose artwork we already retried once
     private var mode = "idle"          // idle | cover
     private var lastSrc: String?
     private var lastSig = ""
-    private(set) var status = "Now Playing Wallpaper"
+    private(set) var status = appName  // main thread only
 
     var onStatus: ((String) -> Void)?
 
+    /// New state from a Music notification. When a track is playing, ask Music for
+    /// its album artist, so a guest-artist track ("Air & Beth Hirsch") keeps the album's
+    /// cover; if Music can't be asked, go by the notification.
+    func update(_ np: NowPlaying) {
+        q.async { [weak self] in
+            guard let self else { return }
+            var np = np
+            if np.playing, let asked = queryNowPlaying(), asked.playing, asked.album == np.album { np = asked }
+            self.now = np
+            self.work()
+        }
+    }
+
+    /// Ask Music directly (at launch, after wake, or when a notification lacked details).
+    func refresh() {
+        q.async { [weak self] in self?.now = queryNowPlaying() ?? NowPlaying(playing: false); self?.work() }
+    }
+
+    /// Re-run with the state we have (after a settings change).
     func kick() {
         q.async { [weak self] in self?.work() }
     }
 
     private func setStatus(_ s: String) {
-        status = s
-        DispatchQueue.main.async { [weak self] in self?.onStatus?(s) }
+        DispatchQueue.main.async { [weak self] in
+            self?.status = s
+            self?.onStatus?(s)
+        }
     }
 
     private func canvasSize() -> (Int, Int) {
@@ -330,13 +490,9 @@ final class Engine {
     }
 
     private func work() {
-        if busy { return }
-        busy = true
-        defer { busy = false }
-
         let d = UserDefaults.standard
         if !d.bool(forKey: K.enabled) {
-            if mode == "cover" { restoreOriginal(); mode = "idle"; lastKey = "" }
+            if mode == "cover" { restoreOriginal(); mode = "idle"; shownKey = "" }
             setStatus("Album art wallpaper: Off")
             return
         }
@@ -348,31 +504,47 @@ final class Engine {
             if mode == "cover", let s = lastSrc, fm.fileExists(atPath: s) { render(s) }
         }
 
-        let state = currentTrackKey()
-        if state.hasPrefix("PLAYING|||") {
-            let key = String(state.dropFirst(10))
-            if key != lastKey || mode != "cover" {
-                if mode == "idle", d.string(forKey: K.original) == nil,
-                   let cur = currentWallpaperPath(), !cur.hasPrefix(supportDir.path) {
-                    d.set(cur, forKey: K.original)
-                }
-                let parts = key.components(separatedBy: "|||")
-                let artist = parts.indices.contains(0) ? parts[0] : ""
-                let album = parts.indices.contains(1) ? parts[1] : ""
-                let raw = supportDir.appendingPathComponent("raw_\(Int(Date().timeIntervalSince1970)).img").path
-                var got: String?
-                if fetchHiRes(artist: artist, album: album, to: raw) { got = raw }
-                else if saveEmbeddedArtwork(to: raw) { got = raw }
-                if let g = got {
-                    render(g)
-                    lastKey = key
-                    mode = "cover"
-                    setStatus("♪  \(artist) — \(album)")
-                }
-            }
-        } else {
+        guard now.playing else {
             // paused / stopped / not running -> keep the current cover up
-            setStatus(mode == "cover" ? "Music paused" : "Now Playing Wallpaper")
+            setStatus(mode == "cover" ? "Music paused" : appName)
+            return
+        }
+
+        let np = now
+        let key = np.albumKey
+        if key == shownKey && mode == "cover" {   // next song, same album: nothing to do
+            setStatus("♪  \(np.artist) — \(np.album)")
+            return
+        }
+
+        if mode == "idle", d.string(forKey: K.original) == nil,
+           let cur = currentWallpaperPath(), !cur.hasPrefix(supportDir.path) {
+            d.set(cur, forKey: K.original)
+        }
+
+        var got: String?
+        let cached = cachedArtworkPath(for: key)
+        if fm.fileExists(atPath: cached) {
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: cached)   // mark as recently used
+            got = cached
+        } else if fetchHiRes(artist: np.artist, album: np.album, to: cached) {
+            got = cached
+            pruneArtworkCache()
+        } else {
+            let raw = supportDir.appendingPathComponent("raw_\(Int(Date().timeIntervalSince1970)).img").path
+            if saveEmbeddedArtwork(to: raw) { got = raw }
+        }
+
+        if let g = got {
+            render(g)
+            shownKey = key
+            failedKey = ""
+            mode = "cover"
+            setStatus("♪  \(np.artist) — \(np.album)")
+        } else if failedKey != key {
+            // No cover yet (offline, or Music still loading the track): try once more.
+            failedKey = key
+            q.asyncAfter(deadline: .now() + 20) { [weak self] in self?.work() }
         }
     }
 }
@@ -383,7 +555,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     let engine = Engine()
-    var timer: Timer?
+    var observers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ note: Notification) {
         if let b = item.button {
@@ -393,8 +565,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         engine.onStatus = { [weak self] s in self?.item.button?.toolTip = s }
         rebuild()
-        engine.kick()
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in self?.engine.kick() }
+
+        // Music posts this on every play / pause / track change, so there's no polling.
+        observers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.Music.playerInfo"), object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            if let np = nowPlaying(fromPlayerInfo: note.userInfo ?? [:]) { self.engine.update(np) }
+            else { self.engine.refresh() }
+        })
+        // Notifications sent while the Mac slept are lost; re-read after wake.
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.engine.refresh() })
+        engine.refresh()
 
         // On first run, start at login automatically (matches the old behavior;
         // can be turned off from the menu).
