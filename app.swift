@@ -80,9 +80,10 @@ func pickArtist(albumArtist: String?, artist: String?) -> String {
     return aa.isEmpty ? (artist ?? "") : aa
 }
 
-/// Asks Music directly. Used once at launch and as a fallback when a playerInfo
-/// notification arrives without album details.
-func queryNowPlaying() -> NowPlaying {
+/// Asks Music directly: at launch, after wake, and when a track starts (the playerInfo
+/// notification has no album artist). Returns nil if Music couldn't be asked, e.g.
+/// the user declined the permission to control it.
+func queryNowPlaying() -> NowPlaying? {
     guard musicIsRunning() else { return NowPlaying(playing: false) }
     let src = """
     tell application "Music"
@@ -95,15 +96,16 @@ func queryNowPlaying() -> NowPlaying {
         end try
     end tell
     """
-    guard let r = runAS(src), r.hasPrefix("PLAYING|||") else { return NowPlaying(playing: false) }
+    guard let r = runAS(src) else { return nil }
     let p = r.components(separatedBy: "|||")
-    guard p.count >= 4 else { return NowPlaying(playing: false) }
+    guard r.hasPrefix("PLAYING|||"), p.count >= 4 else { return NowPlaying(playing: false) }
     return NowPlaying(playing: true, artist: pickArtist(albumArtist: p[1], artist: p[2]), album: p[3])
 }
 
 /// Reads the `com.apple.Music.playerInfo` notification Music posts on every change.
-/// Returns nil when it says "playing" but carries no album (some radio and streams),
-/// so the caller can fall back to `queryNowPlaying()`.
+/// It carries the track artist but not the album artist, so `Engine.update` asks Music
+/// for that and uses this only as a fallback. Returns nil when it says "playing" but
+/// carries no album (some radio and streams).
 func nowPlaying(fromPlayerInfo info: [AnyHashable: Any]) -> NowPlaying? {
     guard (info["Player State"] as? String) == "Playing" else { return NowPlaying(playing: false) }
     let album = (info["Album"] as? String) ?? ""
@@ -199,29 +201,37 @@ func bestArtworkURL(in results: [[String: Any]], artist: String, album: String) 
     return best?.url
 }
 
+/// Stores to search: this Mac's region first (many albums, e.g. Japanese ones, aren't
+/// in the US store), then the US store, which has the most complete catalog.
+let artworkStores: [String] = {
+    let region = Locale.current.region?.identifier ?? "US"
+    return region == "US" ? ["US"] : [region, "US"]
+}()
+
 /// Downloads the 3000×3000 cover for the matching album. Returns false, rather than
-/// guessing, when no result matches; the caller then uses Music's embedded artwork.
+/// guessing, when no store has a match; the caller then uses Music's embedded artwork.
 func fetchHiRes(artist: String, album: String, to path: String) -> Bool {
-    var comps = URLComponents(string: "https://itunes.apple.com/search")!
-    comps.queryItems = [
-        URLQueryItem(name: "term", value: "\(artist) \(album)"),
-        URLQueryItem(name: "entity", value: "album"),
-        URLQueryItem(name: "limit", value: "10"),
-        // Search the store for this Mac's region; many albums (e.g. Japanese ones)
-        // aren't in the US store, which is the API's default.
-        URLQueryItem(name: "country", value: Locale.current.region?.identifier ?? "US"),
-    ]
-    guard let url = comps.url,
-          let data = syncGet(url),
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let results = json["results"] as? [[String: Any]],
-          let art100 = bestArtworkURL(in: results, artist: artist, album: album) else { return false }
-    // upgrade the size token (…/100x100bb.jpg -> …/3000x3000bb.jpg)
-    let hi = art100.replacingOccurrences(
-        of: #"/\d{2,5}x\d{2,5}bb"#, with: "/3000x3000bb",
-        options: .regularExpression)
-    guard let hiURL = URL(string: hi), let img = syncGet(hiURL), !img.isEmpty else { return false }
-    do { try img.write(to: URL(fileURLWithPath: path)); return true } catch { return false }
+    for country in artworkStores {
+        var comps = URLComponents(string: "https://itunes.apple.com/search")!
+        comps.queryItems = [
+            URLQueryItem(name: "term", value: "\(artist) \(album)"),
+            URLQueryItem(name: "entity", value: "album"),
+            URLQueryItem(name: "limit", value: "10"),
+            URLQueryItem(name: "country", value: country),
+        ]
+        guard let url = comps.url,
+              let data = syncGet(url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = json["results"] as? [[String: Any]],
+              let art100 = bestArtworkURL(in: results, artist: artist, album: album) else { continue }
+        // upgrade the size token (…/100x100bb.jpg -> …/3000x3000bb.jpg)
+        let hi = art100.replacingOccurrences(
+            of: #"/\d{2,5}x\d{2,5}bb"#, with: "/3000x3000bb",
+            options: .regularExpression)
+        guard let hiURL = URL(string: hi), let img = syncGet(hiURL), !img.isEmpty else { continue }
+        do { try img.write(to: URL(fileURLWithPath: path)); return true } catch { return false }
+    }
+    return false
 }
 
 // MARK: - artwork cache
@@ -408,14 +418,22 @@ final class Engine {
 
     var onStatus: ((String) -> Void)?
 
-    /// New state from a Music notification.
+    /// New state from a Music notification. When a track is playing, ask Music for
+    /// its album artist, so a guest-artist track ("Air & Beth Hirsch") keeps the album's
+    /// cover; if Music can't be asked, go by the notification.
     func update(_ np: NowPlaying) {
-        q.async { [weak self] in self?.now = np; self?.work() }
+        q.async { [weak self] in
+            guard let self else { return }
+            var np = np
+            if np.playing, let asked = queryNowPlaying(), asked.playing, asked.album == np.album { np = asked }
+            self.now = np
+            self.work()
+        }
     }
 
     /// Ask Music directly (at launch, after wake, or when a notification lacked details).
     func refresh() {
-        q.async { [weak self] in self?.now = queryNowPlaying(); self?.work() }
+        q.async { [weak self] in self?.now = queryNowPlaying() ?? NowPlaying(playing: false); self?.work() }
     }
 
     /// Re-run with the state we have (after a settings change).

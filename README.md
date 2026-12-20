@@ -73,7 +73,8 @@ Click the menu bar icon (a record on a sleeve):
 ## How it works
 
 ```
-Apple Music (playerInfo notification)  →  album artist / album
+Apple Music (playerInfo notification)  →  album
+            + one AppleScript read per new track  →  album artist
         │
         ▼
 artwork cache  →  or iTunes Search API, best match  →  3000×3000 cover
