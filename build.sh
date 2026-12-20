@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 
 NAME="Sleeve"
 BUNDLE_ID="com.0xjean.sleeve"
-VERSION="1.0"
+VERSION="1.1"
 
 APP="/Applications/${NAME}.app"
 EXEC="$(echo "$NAME" | tr -d ' ')"   # executable name, no spaces

@@ -14,8 +14,13 @@ it: the sharp square cover floating over a color-matched, blurred background.
 
 ## Features
 
-- **High-res artwork** — pulls the cover up to 3000×3000 from the iTunes API, with the
-  artwork embedded in Music as a fallback (local files / offline).
+- **High-res artwork** — pulls the cover up to 3000×3000 from the iTunes API, checking
+  that the album and artist match what you're playing, and uses the artwork embedded in
+  Music when there's no match (local files, offline, albums missing from the store).
+- **Instant and idle** — reacts to Music's own play/pause/track notifications instead of
+  polling, and only redraws when the album changes, not on every song.
+- **Artwork cache** — the last 40 covers stay on disk, so replaying an album needs no
+  download.
 - **Background styles** — Blur, Frosted Glass, Bokeh, Zoom, Crystal, Mosaic.
 - **Texture overlays** (combine with any style) — Grain, Noise, Pixelate.
 - **Cover size** and **effect amount** controls.
@@ -54,7 +59,8 @@ open "/Applications/Sleeve.app"
 ```
 
 On first launch, approve the one-time prompt to **control Music** — that's how Sleeve
-reads the current track. It changes nothing in Music; it only reads what's playing.
+reads the current track and its embedded artwork. It changes nothing in Music; it only
+reads what's playing. (Since 1.1 it no longer asks to control System Events.)
 
 ## Usage
 
@@ -67,10 +73,11 @@ Click the menu bar icon (a record on a sleeve):
 ## How it works
 
 ```
-Apple Music (AppleScript)  →  current artist / album
+Apple Music (playerInfo notification)  →  album artist / album
         │
         ▼
-iTunes Search API  →  3000×3000 cover   (fallback: artwork embedded in Music)
+artwork cache  →  or iTunes Search API, best match  →  3000×3000 cover
+                    (fallback: artwork embedded in Music, via AppleScript)
         │
         ▼
 Core Image  →  aspect-fill + blur/style + texture + sharp centered cover + shadow
